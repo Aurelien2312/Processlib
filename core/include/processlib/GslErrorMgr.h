@@ -20,6 +20,12 @@
 // You should have received a copy of the GNU General Public License
 // along with this program; if not, see <http://www.gnu.org/licenses/>.
 //###########################################################################
+
+#pragma once
+
+#if !defined(PROCESSLIB_GSLERRORMGR_H)
+#define PROCESSLIB_GSLERRORMGR_H
+
 #ifndef __unix
 #pragma warning(disable:4251)
 #endif
@@ -30,7 +36,18 @@
 
 #include "processlib/Compatibility.h"
 
-/** @brief this class manage error message in thread safe maner
+#if defined(_WIN32)
+template <>
+struct std::less<pthread_t>
+{
+   bool operator()(pthread_t const& lhs, pthread_t const& rhs) const
+   {
+      return lhs.p < rhs.p;
+   }
+};
+#endif //defined(_WIN32)
+
+/** @brief this class manage error message in a thread safe manner
  */
 class DLL_EXPORT GslErrorMgr
 {
@@ -46,6 +63,9 @@ class DLL_EXPORT GslErrorMgr
   ErrnoType		_lastGslErrno;
   static GslErrorMgr	_errorMgr;
 
-  GslErrorMgr(); 
+  GslErrorMgr();
   static void _error_handler(const char*,const char *,int,int);
 };
+
+
+#endif //!defined(PROCESSLIB_GSLERRORMGR_H)

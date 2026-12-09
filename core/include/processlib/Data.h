@@ -20,6 +20,12 @@
 // You should have received a copy of the GNU General Public License
 // along with this program; if not, see <http://www.gnu.org/licenses/>.
 //###########################################################################
+
+#pragma once
+
+#if !defined(PROCESSLIB_DATA_H)
+#define PROCESSLIB_DATA_H
+
 #ifndef __unix
 #pragma warning(disable:4251)
 #pragma warning(disable:4244)
@@ -32,33 +38,58 @@
 #include <vector>
 #include <string>
 #include <cstring>
+#include <functional>
 
 #include "processlib/Compatibility.h"
 #include "processlib/ProcessExceptions.h"
+#include "processlib/Container.h"
+#include "processlib/sideband/Data.h"
 
-#ifndef __DATA_H
-#define __DATA_H
-struct DLL_EXPORT Buffer
+struct DLL_EXPORT BufferBase
 {
-  class DLL_EXPORT Callback
+  virtual ~BufferBase()
   {
-  public:
-    virtual ~Callback() {}
-    virtual void destroy(void *dataPt) = 0;
-  };
-
-  enum Ownership {MAPPED,SHARED};
-  ~Buffer()
-  {
-    if(callback)
-      callback->destroy(data);
     pthread_mutex_destroy(&_lock);
   }
-  Buffer() : owner(SHARED),refcount(1),data(NULL),callback(NULL)
+  void unref()
+  {
+    while(pthread_mutex_lock(&_lock)) ;
+    bool destroy = (--refcount == 0);
+    pthread_mutex_unlock(&_lock);
+    if(destroy)
+	delete this;
+  }
+  void ref()
+  {
+    while(pthread_mutex_lock(&_lock)) ;
+    ++refcount;
+    pthread_mutex_unlock(&_lock);
+  }
+  virtual const char *type() const = 0;
+
+  volatile int          refcount;
+  void			*data;
+  pthread_mutex_t	_lock;
+
+ protected:
+  BufferBase(void *p = NULL) : refcount(1),data(p)
   {
     pthread_mutex_init(&_lock,NULL);
   }
-  explicit Buffer(int aSize) :owner(SHARED),refcount(1),callback(NULL)
+};
+
+struct DLL_EXPORT Buffer : BufferBase
+{
+  virtual ~Buffer()
+  {
+#ifdef __unix
+    free(data);
+#else
+    _aligned_free(data);
+#endif
+  }
+
+  Buffer(int aSize)
   {
 #ifdef __unix
     if(posix_memalign(&data,16,aSize))
@@ -67,77 +98,53 @@ struct DLL_EXPORT Buffer
     if(!data)
 #endif
       std::cerr << "Can't allocate memory" << std::endl;
-    pthread_mutex_init(&_lock,NULL);
   }
-  void unref()
+
+  Buffer(void *p) : BufferBase(p)
   {
-    while(pthread_mutex_lock(&_lock)) ;
-    if(!(--refcount))
-      {
-	if(owner == SHARED && data)
-#ifdef __unix
-	  free(data);
-#else
-	_aligned_free(data);
-#endif
-	pthread_mutex_unlock(&_lock);
-	delete this;
-      }
-    else
-      pthread_mutex_unlock(&_lock);
   }
-  void ref()
+
+  const char *type() const override
   {
-    while(pthread_mutex_lock(&_lock)) ;
-    ++refcount;
-    pthread_mutex_unlock(&_lock);
+    return "Standard";
   }
-  Ownership		owner;
-  volatile int          refcount;
-  void			*data;
-  pthread_mutex_t	_lock;
-  Callback*		callback;
 };
+
+struct DLL_EXPORT MappedBuffer : BufferBase
+{
+  virtual ~MappedBuffer()
+  {
+    if (deleter)
+      deleter(data);
+  }
+
+  template <class D>
+  MappedBuffer(void *p, D&& d) : BufferBase(p), deleter(std::forward<D>(d))
+  {
+  }
+
+  const char *type() const override
+  {
+    return "Mapped";
+  }
+
+ protected:
+  std::function<void(void *)> deleter;
+};
+
 struct DLL_EXPORT Data
 {
-  class DLL_EXPORT HeaderContainer
-  {
-  public:
-    typedef std::map<std::string,std::string> Header;
-    
-    HeaderContainer();
-    HeaderContainer(const HeaderContainer &cnt);
-    ~HeaderContainer();
-    
-    void insert(const char *key,const char *value);
-    void insertOrIncKey(const std::string &key,const std::string &value);
-    void erase(const char *key);
-    void clear();
+  typedef Container<std::string> HeaderContainer;
+  typedef Container<sideband::DataPtr> SidebandContainer;
 
-    const char* get(const char *key,const char *defaultValue = NULL) const;
-    int size() const;
-
-    const char* operator[](const char *aKey) const {return get(aKey);}
-
-    HeaderContainer& operator=(const HeaderContainer&);
-
-    // ExpertMethodes for macro insertion a loop
-    void lock();
-    void unlock();
-    pthread_mutex_t* mutex() const;
-    Header& header();
-    const Header& header() const;
-  private:
-    struct HeaderHolder;
-    HeaderHolder *_header;
-  };
   enum TYPE {UNDEF,UINT8,INT8,UINT16,INT16,UINT32,INT32,UINT64,INT64,FLOAT,DOUBLE};
+
   Data() : type(UNDEF),frameNumber(-1),timestamp(0.),buffer(NULL) {}
   Data(const Data &aData) : buffer(NULL)
   {
     *this = aData;
   }
-  ~Data() 
+  ~Data()
   {
     if(buffer)
       buffer->unref();
@@ -148,13 +155,13 @@ struct DLL_EXPORT Data
     type = aData.type;
     dimensions = aData.dimensions;
   }
-  void setBuffer(Buffer *aBuffer)
+  void setBuffer(BufferBase *aBuffer)
   {
     if(aBuffer) aBuffer->ref();
     if(buffer) buffer->unref();
     buffer = aBuffer;
   }
-  void releaseBuffer() 
+  void releaseBuffer()
   {
     if(buffer) buffer->unref();
     buffer = NULL;
@@ -163,7 +170,7 @@ struct DLL_EXPORT Data
   }
   inline void * data() {return buffer ? buffer->data : NULL;}
   inline const void * data() const {return buffer ? buffer->data : NULL;}
-  inline int size() const 
+  inline int size() const
   {
     int returnSize = depth();
     for(std::vector<int>::const_iterator i = dimensions.begin();
@@ -190,7 +197,7 @@ struct DLL_EXPORT Data
 	depth = 8;break;
       case FLOAT: depth = 4;break;
       case DOUBLE: depth = 8;break;
-      default: 
+      default:
 	depth = 0;break;
       }
     return depth;
@@ -221,6 +228,7 @@ struct DLL_EXPORT Data
     aReturnData.frameNumber = frameNumber;
     aReturnData.timestamp = timestamp;
     aReturnData.header = header;
+    aReturnData.sideband = sideband;
     aReturnData.buffer = new Buffer(aReturnData.size());
     return aReturnData;
   }
@@ -232,6 +240,7 @@ struct DLL_EXPORT Data
     aReturnData.frameNumber = frameNumber;
     aReturnData.timestamp = timestamp;
     aReturnData.header = header;
+    aReturnData.sideband = sideband;
     if(buffer)
       {
 	aReturnData.buffer = new Buffer(size());
@@ -249,6 +258,7 @@ struct DLL_EXPORT Data
     aReturnData.frameNumber = frameNumber;
     aReturnData.timestamp = timestamp;
     aReturnData.header = header;
+    aReturnData.sideband = sideband;
     if(depth() != 1)
       {
 	aReturnData.type = INT8;
@@ -286,6 +296,7 @@ struct DLL_EXPORT Data
       frameNumber = aData.frameNumber;
       timestamp = aData.timestamp;
       header    = aData.header;
+      sideband = aData.sideband;
       setBuffer(aData.buffer);
       return *this;
     }
@@ -295,7 +306,8 @@ struct DLL_EXPORT Data
   int       			frameNumber;
   double    			timestamp;
   mutable HeaderContainer 	header;
-  mutable Buffer *		buffer;
+  mutable SidebandContainer sideband;
+  mutable BufferBase *		buffer;
 
  private:
   template<class INPUT>
@@ -309,7 +321,7 @@ struct DLL_EXPORT Data
       for(int i = 0;i < pixelnb;++i,++aSrcPt,++aDstPt)
 	*aDstPt = char(*aSrcPt);
     }
-  template<class OUTPUT,class INPUT> 
+  template<class OUTPUT,class INPUT>
     static void _cast(OUTPUT* dst,INPUT* src,int nbItems)
   {
     while(nbItems)
@@ -331,16 +343,17 @@ Data Data::cast(Data::TYPE aType)
   aReturnData.frameNumber = frameNumber;
   aReturnData.timestamp = timestamp;
   aReturnData.header = header;
+  aReturnData.sideband = sideband;
 
   aReturnData.buffer = new Buffer(aReturnData.size());
   int nbItems = aReturnData.size() / aReturnData.depth();
-    
+
   switch(type)
     {
     case UINT8:
       switch(aReturnData.type)
 	{
-	case UINT16: 
+	case UINT16:
 	  Data::_cast((unsigned short*)aReturnData.data(),
 		      (unsigned char*)data(),nbItems);
 	  break;
@@ -348,7 +361,7 @@ Data Data::cast(Data::TYPE aType)
 	  Data::_cast((short*)aReturnData.data(),
 		      (unsigned char*)data(),nbItems);
 	  break;
-	case UINT32:	    
+	case UINT32:
 	  Data::_cast((unsigned int*)aReturnData.data(),
 		      (unsigned char*)data(),nbItems);
 	  break;
@@ -379,7 +392,7 @@ Data Data::cast(Data::TYPE aType)
     case INT8:
       switch(aReturnData.type)
 	{
-	case UINT16: 
+	case UINT16:
 	  Data::_cast((unsigned short*)aReturnData.data(),
 		      (char*)data(),nbItems);
 	  break;
@@ -387,7 +400,7 @@ Data Data::cast(Data::TYPE aType)
 	  Data::_cast((short*)aReturnData.data(),
 		      (char*)data(),nbItems);
 	  break;
-	case UINT32:	    
+	case UINT32:
 	  Data::_cast((unsigned int*)aReturnData.data(),
 		      (char*)data(),nbItems);
 	  break;
@@ -418,7 +431,7 @@ Data Data::cast(Data::TYPE aType)
     case UINT16:
       switch(aReturnData.type)
 	{
-	case UINT32:	    
+	case UINT32:
 	  Data::_cast((unsigned int*)aReturnData.data(),
 		      (unsigned short*)data(),nbItems);
 	  break;
@@ -449,11 +462,11 @@ Data Data::cast(Data::TYPE aType)
     case INT16:
       switch(aReturnData.type)
 	{
-	case UINT16:	    
+	case UINT16:
 	  Data::_cast((unsigned short*)aReturnData.data(),
 		      (short*)data(),nbItems);
 	  break;
-	case UINT32:	    
+	case UINT32:
 	  Data::_cast((unsigned int*)aReturnData.data(),
 		      (short*)data(),nbItems);
 	  break;
@@ -507,7 +520,7 @@ Data Data::cast(Data::TYPE aType)
     case INT32:
       switch(aReturnData.type)
 	{
-	case UINT32:	    
+	case UINT32:
 	  Data::_cast((unsigned int*)aReturnData.data(),
 		      (int*)data(),nbItems);
 	  break;
@@ -609,17 +622,12 @@ Data Data::cast(Data::TYPE aType)
   return aReturnData;
 }
 
-DLL_EXPORT std::ostream& operator<<(std::ostream &os,
-				    const Data::HeaderContainer &aHeader);
-
-inline std::ostream& operator<<(std::ostream &os,const Buffer &aBuffer)
+inline std::ostream& operator<<(std::ostream &os,const BufferBase &aBuffer)
 {
-  const char *anOwnerShip = (aBuffer.owner == 
-			     Buffer::MAPPED) ? "Mapped" : "Shared";
   os << "<"
-     << "owner=" << anOwnerShip << ", "
+     << "type=" << aBuffer.type() << ", "
      << "refcount=" << aBuffer.refcount << ", "
-     << "data=" << aBuffer.data 
+     << "data=" << aBuffer.data
      << ">";
   return os;
 }
@@ -651,7 +659,8 @@ inline std::ostream& operator<<(std::ostream &os,const Data &aData)
 
   os << "frameNumber=" << aData.frameNumber << ", "
      << "timestamp=" << aData.timestamp << ", "
-     << "header=" << aData.header << ", ";
+     << "header=" << aData.header << ", "
+	 << "sideband=" << aData.sideband << ", ";
   if(aData.buffer)
     os << "buffer=" << *aData.buffer;
   else
@@ -660,5 +669,4 @@ inline std::ostream& operator<<(std::ostream &os,const Data &aData)
   return os;
 }
 
-
-#endif
+#endif //!defined(PROCESSLIB_DATA_H)

@@ -2,10 +2,12 @@
 // This file is part of ProcessLib, a submodule of LImA project the
 // Library for Image Acquisition
 //
-// Copyright (C) : 2009-2011
+// Copyright (C) : 2009-2025
 // European Synchrotron Radiation Facility
-// BP 220, Grenoble 38043
+// CS40220 38043 Grenoble Cedex 9 
 // FRANCE
+//
+// Contact: lima@esrf.fr
 //
 // This is free software; you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -20,56 +22,319 @@
 // You should have received a copy of the GNU General Public License
 // along with this program; if not, see <http://www.gnu.org/licenses/>.
 //###########################################################################
-%Module(name=processlib,version=0)
+%Module(name=lima.processlib, use_limited_api=True)
 
 %ModuleHeaderCode
-#if PY_VERSION_HEX >= 0x03000000
+#define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
+#define NO_IMPORT_ARRAY
+#define PY_ARRAY_UNIQUE_SYMBOL _processlibNumpyArray
+#include "numpy/arrayobject.h"
+#if (defined(NPY_API_VERSION) && NPY_API_VERSION >= 0x00000004 && PY_VERSION_HEX >= 0x03000000)
+#include "numpy/npy_3kcompat.h"
+#endif
+
+#if PY_MAJOR_VERSION >= 3
 extern "C" { int processlib_import_array();}
 #else
 extern "C" { void processlib_import_array();}
 #endif
+
+#include "processlib/Data.h"
+
 %End
 
 %PostInitialisationCode
 processlib_import_array();
 %End
 
-%Exception Data_Header_Iter_Stop_iteration /PyName=StopIteration/
+%ModuleHeaderCode
+#include <string>
+#include <map>
+#include <memory>
+#include <Python.h>
+
+inline PyObject *sipConvertToPyStr(const std::string& s)
+{
+    PyObject *newstring;
+
+    // convert an std::string to a Python (unicode) string
+    newstring = PyUnicode_DecodeUTF8(s.c_str(), s.length(), NULL);
+    if (newstring == NULL) {
+        PyErr_Clear();
+        newstring = PyUnicode_FromString(s.c_str());
+    }
+  return newstring;
+}
+
+inline bool sipCheckConvertFromPyStr(PyObject *sipPy)
+{
+    return (PyBytes_Check(sipPy) || PyUnicode_Check(sipPy));
+}
+
+inline std::string sipConvertFromPyStr(PyObject *sipPy)
+{
+    std::string s;
+    // Allow a Python string (or a unicode string) whenever a string is
+    // expected.
+    // If argument is a Unicode string, just decode it to UTF-8
+    // If argument is a Python string, assume it's UTF-8
+    if (PyUnicode_Check(sipPy)) {
+        PyObject *pyS = PyUnicode_AsEncodedString(sipPy, "UTF-8", "");
+        s = PyBytes_AsString(pyS);
+        Py_DECREF(pyS);
+    } else if (PyBytes_Check(sipPy)) {
+        s = PyBytes_AsString(sipPy);
+    } else if (sipPy != Py_None) {
+        throw std::exception();
+    }
+    return s;
+}
+
+template <class T>
+struct ContainerItemIterator
+{
+    typedef typename T::Map Map;
+    typedef typename Map::iterator MapIter;
+    typedef typename T::SharedLockedPtr SharedLockedPtr;
+
+    ContainerItemIterator(SharedLockedPtr ref) : _ref(ref)
+    {
+      if (check()) {
+        _cur = _ref->begin();
+	_end = _ref->end();
+      }
+    }
+
+    bool check() { return _ref.isLocked(); }
+
+    MapIter& getCur() { return *(check() ? &_cur : &_end); }
+    MapIter& getEnd() { return _end; }
+
+private:
+    SharedLockedPtr _ref;
+    MapIter _cur;
+    MapIter _end;
+};
+
+
+template <class T>
+class ContainerContextManager
+{
+public:
+    typedef typename T::SharedLockedPtr SharedLockedPtr;
+
+    static const char *LockedAttrName;
+
+    static PyObject *enter(const sipTypeDef *sipRefDef, PyObject *sipPy,
+                           T *sipCpp, int *sipIsErr)
+    {
+        bool is_locked = inContext(sipRefDef, sipPy, sipIsErr);
+        if (is_locked && !*sipIsErr) {
+            PyErr_SetString(PyExc_RuntimeError, "Container already running a "
+	                                        "ContextManager");
+            *sipIsErr = 1;
+        }
+	if (*sipIsErr)
+	    return NULL;
+	SharedLockedPtr *cppRef;
+	Py_BEGIN_ALLOW_THREADS
+	cppRef = new SharedLockedPtr(*sipCpp);
+        Py_END_ALLOW_THREADS
+	PyObject* pyRef = sipConvertFromNewType(cppRef, sipRefDef, Py_None);
+	if (!pyRef) {
+            PyErr_SetString(PyExc_RuntimeError, "Cannot create Container "
+	                                        "SharedLockedPtr python object");
+            delete cppRef;
+	    *sipIsErr = 1;
+	    return NULL;
+        }
+        if (PyObject_SetAttrString(sipPy, LockedAttrName, pyRef) != 0) {
+            Py_DECREF(pyRef);
+	    *sipIsErr = 1;
+	    return NULL;
+	}
+        return pyRef;
+    }
+
+    static void exit(const sipTypeDef *sipRefDef, PyObject *sipPy, int *sipIsErr)
+    {
+        if (!PyObject_HasAttrString(sipPy, LockedAttrName)) {
+	    PyErr_WarnEx(PyExc_RuntimeWarning, "Container ContextManager "
+	                "does not have locked attribute", 1);
+	    return;
+        }
+        PyObject *pyRef = PyObject_GetAttrString(sipPy, LockedAttrName);
+	if (!pyRef) {
+            PyErr_Format(PyExc_RuntimeError, "Cannot get %s Container "
+	                 "ContextManager attribute", LockedAttrName);
+	    *sipIsErr = 1;
+	    return;
+	}
+	PyObject *res = PyObject_CallMethod(pyRef, "unLock", NULL);
+	if (!res) {
+	    *sipIsErr = 1;
+	} else {
+	    Py_DECREF(res);
+            if (PyObject_DelAttrString(sipPy, LockedAttrName) != 0)
+                *sipIsErr = 1;
+	}
+	Py_DECREF(pyRef);
+    }
+
+    static bool inContext(const sipTypeDef *sipRefDef, PyObject *sipPy,
+                          int *sipIsErr)
+    {
+        if (!PyObject_HasAttrString(sipPy, LockedAttrName))
+	    return false;
+        PyObject *pyRef = PyObject_GetAttrString(sipPy, LockedAttrName);
+	if (!pyRef) {
+            PyErr_Format(PyExc_RuntimeError, "Cannot get %s Container "
+	                 "ContextManager attribute", LockedAttrName);
+	    *sipIsErr = 1;
+	    return false;
+	}
+	bool is_locked = false;
+	PyObject *locked = PyObject_CallMethod(pyRef, "isLocked", NULL);
+	if (!locked) {
+	    *sipIsErr = 1;
+	} else {
+            if (!PyBool_Check(locked)) {
+                PyErr_SetString(PyExc_RuntimeError, "Container.SharedLockedPtr.isLocked "
+		                "returned non-boolean object");
+                *sipIsErr = 1;
+	    } else {
+                is_locked = (locked == Py_True);
+	    }
+            Py_DECREF(locked);
+	}
+	Py_DECREF(pyRef);
+	return is_locked;
+    }
+
+    // this function must be called only if inContext
+    // it will rise an exception otherwise
+    static SharedLockedPtr getLockedPtr(const sipTypeDef *sipRefDef, PyObject *sipPy)
+    {
+        if (!PyObject_HasAttrString(sipPy, LockedAttrName))
+            throw ProcessException("Container ContextManager not active");
+        PyObject *pyRef = PyObject_GetAttrString(sipPy, LockedAttrName);
+	if (!pyRef)
+	    throw ProcessException("Cannot get Container ContextManager attr");
+        int state, sipIsErr = 0;
+	void *p = sipConvertToType(pyRef, sipRefDef, NULL, SIP_NOT_NONE,
+	                           &state, &sipIsErr);
+	if (!p || sipIsErr) {
+	    if (p)
+	       sipReleaseType(p, sipRefDef, state);
+	    Py_DECREF(pyRef);
+	    throw ProcessException("Cannot convert to C++ LocketPtr type");
+        }
+	SharedLockedPtr *cppRef = (SharedLockedPtr *) p;
+	SharedLockedPtr res = *cppRef;
+	sipReleaseType(cppRef, sipRefDef, state);
+	Py_DECREF(pyRef);
+	return res;
+    }
+};
+
+template <class T>
+const char *ContainerContextManager<T>::LockedAttrName = "__locked_ptr";
+
+typedef ContainerItemIterator<Data::HeaderContainer> Data_HeaderContainer_itemIterator;
+
+%End
+
+
+%UnitCode
+
+#ifndef LIMA_REPR_CODE
+#define LIMA_REPR_CODE \
+	do { \
+		std::ostringstream str; \
+		str << *sipCpp;	\
+		sipRes = sipConvertToPyStr(str.str()); \
+	} while (0);
+#endif //LIMA_REPR_CODE
+
+#ifdef _DEBUG
+# ifdef _MSC_VER  
+   // VC8.0 will complain if system headers are #included both with
+   // and without _DEBUG defined, so we have to #include all the
+   // system headers used by pyconfig.h right here.
+#  include <stddef.h>
+#  include <stdarg.h>
+#  include <stdio.h>
+#  include <stdlib.h>
+#  include <assert.h>
+#  include <errno.h>
+#  include <ctype.h>
+#  include <wchar.h>
+#  include <basetsd.h>
+#  include <io.h>
+#  include <limits.h>
+#  include <float.h>
+#  include <string.h>
+#  include <math.h>
+#  include <time.h>
+# endif
+# undef _DEBUG // Don't let Python force the debug library just because we're debugging.
+# define DEBUG_WRAP_PYTHON_H
+#endif
+
+#include <Python.h>
+
+#ifdef DEBUG_WRAP_PYTHON_H
+# define _DEBUG
+#endif
+
+%End
+
+
+// Translate C++ ProcessException into a Python processlib.ProcessException
+// (a RuntimeError subclass) instead of aborting the interpreter.
+// Requires "exceptions = true" for the bindings in pyproject.toml.
+%Exception ProcessException(SIP_RuntimeError) /Default/
 {
 %TypeHeaderCode
-#include "data_header_iterator.h"
-#include <iostream>
+#include "processlib/ProcessExceptions.h"
 %End
 %RaiseCode
+        const char *detail = sipExceptionRef.getErrMsg().c_str();
         SIP_BLOCK_THREADS
-        PyErr_SetString(PyExc_Exception,"");
+        PyErr_SetString(sipException_ProcessException, detail);
         SIP_UNBLOCK_THREADS
 %End
 };
 
 struct Data_HeaderContainer_itemIterator
 {
-%TypeHeaderCode
-#include "data_header_iterator.h"
-%End
-
 public:
-  Data_HeaderContainer_itemIterator(Data::HeaderContainer&);
-  SIP_PYOBJECT __next__();
-%MethodCode
-if(sipCpp->_cur != sipCpp->_end)
-{
-  sipRes = Py_BuildValue("(ss)",sipCpp->_cur->first.c_str(),sipCpp->_cur->second.c_str());
-  ++(sipCpp->_cur);
-}
-else
- PyErr_SetString(PyExc_StopIteration,"");
-%End
+  Data_HeaderContainer_itemIterator(Data::HeaderContainer::SharedLockedPtr ref);
 
-Data_HeaderContainer_itemIterator* __iter__();
-%MethodCode
-sipRes = sipCpp;
-%End
+  bool check();
+
+  SIP_PYOBJECT __next__();
+  %MethodCode
+  if (!sipCpp->check()) {
+    PyErr_SetString(PyExc_RuntimeError, "HeaderContainer::SharedLockedPtr un-locked "
+                    "during item iteration");
+    sipIsErr = 1;
+  } else {
+    Data_HeaderContainer_itemIterator::MapIter& cur = sipCpp->getCur();
+    if(cur != sipCpp->getEnd()) {
+      sipRes = PyTuple_Pack(2, sipConvertToPyStr(cur->first),
+			       sipConvertToPyStr(cur->second));
+      ++cur;
+    } else {
+      PyErr_SetString(PyExc_StopIteration,"");
+    }
+  }
+  %End
+
+  Data_HeaderContainer_itemIterator* __iter__();
+  %MethodCode
+  sipRes = sipCpp;
+  %End
 };
 
 struct Data
@@ -78,175 +343,572 @@ struct Data
 #include "processlib/Data.h"
 #include "processlib/PoolThreadMgr.h"
 #include <sstream>
-#define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
-#include "numpy/numpyconfig.h"
-#if (defined(NPY_API_VERSION) && NPY_API_VERSION >= 0x00000004 && PY_VERSION_HEX >= 0x03000000)
-#include "numpy/npy_3kcompat.h"
-#endif
-#include "data_header_iterator.h"
 %End
 
   class HeaderContainer
   {
+    %TypeHeaderCode
+    #ifndef SIP_DATA_HEADERCONTAINER
+    #define SIP_DATA_HEADERCONTAINER
+
+    typedef Data::HeaderContainer::Map HeaderMap;
+
+    inline PyObject *sipDataHeaderContainerRepr(
+                         Data::HeaderContainer::SharedLockedPtr headerPtr)
+    {
+        std::stringstream str;
+        str << "{";
+        HeaderMap::iterator it, end = headerPtr->end();
+        bool first = true;
+        for (it = headerPtr->begin(); it != end; ++it, first = false) {
+            if (!first)
+                str << ", ";
+            str << "'" << it->first << "': ";
+            str << "'" << it->second << "'";
+        }
+        str << "}";
+        return sipConvertToPyStr(str.str());
+    }
+
+    inline PyObject *sipDataHeaderContainerValues(
+                         Data::HeaderContainer::SharedLockedPtr headerPtr)
+    {
+        PyObject *sipRes = PyList_New(headerPtr->size());
+        int index = 0;
+        HeaderMap::iterator it, end = headerPtr->end();
+        for (it = headerPtr->begin(); it != end; ++it, ++index)
+            PyList_SetItem(sipRes, index, sipConvertToPyStr(it->second));
+        return sipRes;
+    }
+
+    inline PyObject *sipDataHeaderContainerPop(
+                         Data::HeaderContainer::SharedLockedPtr headerPtr,
+			 PyObject *pyKey, PyObject *defVal, int *sipIsErr)
+    {
+        if (!sipCheckConvertFromPyStr(pyKey) ||
+	    (defVal != NULL && !sipCheckConvertFromPyStr(defVal))) {
+            PyErr_SetString(PyExc_TypeError,
+	                    "Only string key and string value are supported");
+            *sipIsErr = 1;
+	    return NULL;
+        }
+
+        PyObject *sipRes = NULL;
+        std::string cppKey = sipConvertFromPyStr(pyKey);
+        HeaderMap::iterator it = headerPtr->find(cppKey);
+        if (it != headerPtr->end()) {
+            sipRes = sipConvertToPyStr(it->second);
+            headerPtr->erase(it);
+        } else if (defVal) {
+            Py_INCREF(defVal);
+            sipRes = defVal;
+        } else {
+            PyErr_Format(PyExc_KeyError,"Header has no key %s", cppKey.c_str());
+            *sipIsErr = 1;
+        }
+
+        return sipRes;
+    }
+
+    inline void sipDataHeaderContainerUpdate(
+                    Data::HeaderContainer::SharedLockedPtr headerPtr,
+		    PyObject *dict, int *sipIsErr)
+    {
+        PyObject *key, *value;
+        Py_ssize_t pos = 0;
+        while (PyDict_Next(dict, &pos, &key, &value)) {
+            if (!sipCheckConvertFromPyStr(key) ||
+                !sipCheckConvertFromPyStr(value)) {
+                PyErr_SetString(PyExc_TypeError,
+	                        "Only string key and string value are supported");
+                *sipIsErr = 1;
+                return;
+            }
+        }
+
+        pos = 0;
+        while (PyDict_Next(dict, &pos, &key, &value)) {
+	    std::string& item = (*headerPtr)[sipConvertFromPyStr(key).c_str()];
+	    item = sipConvertFromPyStr(value).c_str();
+        }
+    }
+
+    inline PyObject *sipDataHeaderContainerKeys(
+                         Data::HeaderContainer::SharedLockedPtr headerPtr)
+    {
+        PyObject *sipRes = PyList_New(headerPtr->size());
+        int index = 0;
+        HeaderMap::iterator it, end = headerPtr->end();
+        for (it = headerPtr->begin(); it != end; ++it, ++index)
+            PyList_SetItem(sipRes, index, sipConvertToPyStr(it->first));
+	return sipRes;
+    }
+
+    inline PyObject *sipDataHeaderContainerItems(
+                         Data::HeaderContainer::SharedLockedPtr headerPtr)
+    {
+        PyObject *sipRes = PyList_New(headerPtr->size());
+        int index = 0;
+        HeaderMap::iterator it, end = headerPtr->end();
+        for (it = headerPtr->begin(); it != end; ++it, ++index) {
+            PyObject *val = PyTuple_Pack(2, sipConvertToPyStr(it->first),
+    				        sipConvertToPyStr(it->second));
+            PyList_SetItem(sipRes, index, val);
+        }
+	return sipRes;
+    }
+
+    inline bool sipDataHeaderContainerHasKey(
+                    Data::HeaderContainer::SharedLockedPtr headerPtr,
+		    PyObject *pyKey, int *sipIsErr)
+    {
+        if (!sipCheckConvertFromPyStr(pyKey)) {
+            PyErr_Format(PyExc_TypeError,
+	                 "Only string key is supported, but got %s",
+                         Py_TYPE(pyKey)->tp_name);    
+            *sipIsErr = 1;
+	    return false;
+        }
+        std::string key = sipConvertFromPyStr(pyKey);
+        return (headerPtr->find(key) != headerPtr->end());
+    }
+
+    inline void sipDataHeaderContainerSetItem(
+                    Data::HeaderContainer::SharedLockedPtr headerPtr,
+		    PyObject *pyKey, PyObject *pyVal, int *sipIsErr)
+    {
+        if (!sipCheckConvertFromPyStr(pyKey) ||
+	    !sipCheckConvertFromPyStr(pyVal)) {
+            PyErr_SetString(PyExc_TypeError,
+	                    "Only string key and string value are supported");
+	    *sipIsErr = 1;
+	    return;
+        }
+        std::string key, value;
+        key = sipConvertFromPyStr(pyKey); value = sipConvertFromPyStr(pyVal);
+        (*headerPtr)[key] = value;
+    }
+
+    inline PyObject *sipDataHeaderContainerGetItem(
+                         Data::HeaderContainer::SharedLockedPtr headerPtr,
+		         PyObject *pyKey, int *sipIsErr)
+    {
+        if (!sipCheckConvertFromPyStr(pyKey)) {
+            PyErr_SetString(PyExc_TypeError,
+	                    "Only string key and string value are supported");
+	    *sipIsErr = 1;
+	    return NULL;
+        }
+        std::string key = sipConvertFromPyStr(pyKey);
+	HeaderMap::iterator it = headerPtr->find(key);
+	if (it == headerPtr->end()) {
+            PyErr_Format(PyExc_KeyError,"Header has no key %s", key.c_str());
+            *sipIsErr = 1;
+	    return NULL;
+        }
+        return sipConvertToPyStr(it->second);
+    }
+
+    inline PyObject *sipDataHeaderContainerGet(
+                         Data::HeaderContainer::SharedLockedPtr headerPtr,
+			 PyObject *pyKey, PyObject *defVal, int *sipIsErr)
+    {
+        if (!sipCheckConvertFromPyStr(pyKey) ||
+	    (defVal != NULL && !sipCheckConvertFromPyStr(defVal))) {
+            PyErr_SetString(PyExc_TypeError,
+	                    "Only string key and string value are supported");
+            *sipIsErr = 1;
+	    return NULL;
+        }
+
+	PyObject *sipRes;
+        std::string key = sipConvertFromPyStr(pyKey);
+	HeaderMap::iterator it = headerPtr->find(key);
+        if (it != headerPtr->end()) {
+           sipRes = sipConvertToPyStr(it->second);
+        } else if (defVal) {
+            Py_INCREF(defVal);
+            sipRes = defVal;
+        } else {
+            Py_INCREF(Py_None);
+            sipRes = Py_None;
+        }
+
+        return sipRes;
+    }
+
+    typedef
+    ContainerContextManager<Data::HeaderContainer> HeaderContextManager;
+    #endif //SIP_DATA_HEADERCONTAINER
+    %End
+
   public:
+    class SharedLockedPtr
+    {
+    public:
+	SharedLockedPtr(const SharedLockedPtr& o);
+	SharedLockedPtr(const Data::HeaderContainer& cont);
+
+	bool isLocked() const;
+	void unLock();
+
+        SIP_PYOBJECT __repr__() const;
+        %MethodCode
+	if (!sipCpp->isLocked())
+            sipRes = sipConvertToPyStr("<Null LockRef>");
+        else
+            sipRes = sipDataHeaderContainerRepr(*sipCpp);
+        %End
+
+        SIP_PYOBJECT __str__();
+        %MethodCode
+	if (!sipCpp->isLocked())
+            sipRes = sipConvertToPyStr("<Null LockRef>");
+        else
+            sipRes = sipDataHeaderContainerRepr(*sipCpp);
+        %End
+
+        SIP_PYOBJECT values();
+        %MethodCode
+	if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipRes = sipDataHeaderContainerValues(*sipCpp);
+        %End
+
+        SIP_PYOBJECT pop(SIP_PYOBJECT,SIP_PYOBJECT = NULL);
+        %MethodCode
+	if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipRes = sipDataHeaderContainerPop(*sipCpp, a0, a1, &sipIsErr);
+        %End
+
+        void update(SIP_PYDICT);
+        %MethodCode
+        if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipDataHeaderContainerUpdate(*sipCpp, a0, &sipIsErr);
+        %End
+
+        SIP_PYOBJECT keys();
+        %MethodCode
+        if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipRes = sipDataHeaderContainerKeys(*sipCpp);
+        %End
+
+        SIP_PYOBJECT items();
+        %MethodCode
+        if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipRes = sipDataHeaderContainerItems(*sipCpp);
+        %End
+
+        Data_HeaderContainer_itemIterator iteritems();
+        %MethodCode
+        if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipRes = new Data_HeaderContainer_itemIterator(*sipCpp);
+        %End
+
+        bool has_key(SIP_PYOBJECT);
+        %MethodCode
+        if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipRes = sipDataHeaderContainerHasKey(*sipCpp, a0, &sipIsErr);
+        %End
+
+        Py_ssize_t __len__();
+        %MethodCode
+        if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else {
+            sipRes = (*sipCpp)->size();
+	}
+        %End
+
+        void  __setitem__(SIP_PYOBJECT, SIP_PYOBJECT);
+        %MethodCode
+        if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipDataHeaderContainerSetItem(*sipCpp, a0, a1, &sipIsErr);
+        %End
+
+        SIP_PYOBJECT __getitem__(SIP_PYOBJECT) const;
+        %MethodCode
+        if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipRes = sipDataHeaderContainerGetItem(*sipCpp, a0, &sipIsErr);
+        %End
+
+        SIP_PYOBJECT get(SIP_PYOBJECT, SIP_PYOBJECT = NULL) const;
+        %MethodCode
+        if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipRes = sipDataHeaderContainerGet(*sipCpp, a0, a1, &sipIsErr);
+        %End
+    };
+
     HeaderContainer();
-    
 
-SIP_PYOBJECT pop(const char *,const char * = NULL);
-%MethodCode
-PoolThreadMgr::Lock aLock(sipCpp->mutex());
-Data::HeaderContainer::Header &header = sipCpp->header();
-std::map<std::string,std::string>::iterator i = header.find(a0);
-if(i != header.end())
-  sipRes = PyString_FromStringAndSize(i->second.c_str(),i->second.size());
-else if (a1)
-  sipRes = PyString_FromString(a1);
-else
-  {
-   Py_INCREF(Py_None);
-   sipRes = Py_None;
-  }
-%End
+    SIP_PYOBJECT pop(SIP_PYOBJECT,SIP_PYOBJECT = NULL);
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipRes = sipDataHeaderContainerPop(headerPtr, a0, a1, &sipIsErr);
+    %End
 
-void update(SIP_PYDICT);
-%MethodCode
-PyObject *key, *value;
-SIP_SSIZE_T pos = 0;
-PoolThreadMgr::Lock aLock(sipCpp->mutex());
-Data::HeaderContainer::Header &header = sipCpp->header();
-while (PyDict_Next(a0, &pos, &key, &value)) 
- {
-  const char* keystr = PyString_AsString(key);
-  const char* valuestr = PyString_AsString(value);
-  if(!keystr || !valuestr)
-   {
-    std::cout << "Only string key and value are allowed" << std::endl;
-    break;
-   }
-std::pair<std::map<std::string,std::string>::iterator, bool> result = 
-header.insert(std::pair<std::string,std::string>(PyString_AsString(key),PyString_AsString(value)));
-if(!result.second)
-  result.first->second = PyString_AsString(value);
- }
-%End
+    void update(SIP_PYDICT);
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipDataHeaderContainerUpdate(headerPtr, a0, &sipIsErr);
+    %End
 
-SIP_PYOBJECT __repr__() const;
-%MethodCode
-std::stringstream str;
-str << "{";
-PoolThreadMgr::Lock aLock(sipCpp->mutex());
-Data::HeaderContainer::Header &header = sipCpp->header();
-for(std::map<std::string,std::string>::iterator i = header.begin();
-    i != header.end();++i)
-    {
-	str << "'" << i->first << "':";
-	str << "'" << i->second << "',";
+    SIP_PYOBJECT __repr__() const;
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipRes = sipDataHeaderContainerRepr(headerPtr);
+    %End
+
+    SIP_PYOBJECT __str__();
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipRes = sipDataHeaderContainerRepr(headerPtr);
+    %End
+
+    SIP_PYOBJECT __enter__();
+    %MethodCode
+    const sipTypeDef *refTypeDef = sipType_Data_HeaderContainer_SharedLockedPtr;
+    sipRes = HeaderContextManager::enter(refTypeDef, sipSelf, sipCpp, &sipIsErr);
+    %End
+
+    void __exit__(SIP_PYOBJECT,SIP_PYOBJECT,SIP_PYOBJECT);
+    %MethodCode
+    const sipTypeDef *refTypeDef = sipType_Data_HeaderContainer_SharedLockedPtr;
+    HeaderContextManager::exit(refTypeDef, sipSelf, &sipIsErr);
+    %End
+
+    SIP_PYOBJECT values();
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipRes = sipDataHeaderContainerValues(headerPtr);
+    %End
+
+    SIP_PYOBJECT keys();
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipRes = sipDataHeaderContainerKeys(headerPtr);
+    %End
+
+    SIP_PYOBJECT items();
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipRes = sipDataHeaderContainerItems(headerPtr);
+    %End
+
+    Data_HeaderContainer_itemIterator iteritems();
+    %MethodCode
+    typedef HeaderContextManager::SharedLockedPtr SharedLockedPtr;
+    const sipTypeDef *refTypeDef = sipType_Data_HeaderContainer_SharedLockedPtr;
+    try {
+        SharedLockedPtr ref = HeaderContextManager::getLockedPtr(refTypeDef, sipSelf);
+        sipRes = new Data_HeaderContainer_itemIterator(ref);
+    } catch (ProcessException& e) {
+        PyErr_Format(PyExc_RuntimeError, "Error getting lock: %s",
+	             e.getErrMsg().c_str());
+        sipIsErr = 1;
     }
-if(str.str().size() > 1)
-  str.seekp (-1, str.end);
-str << "}";
-const std::string& tmpString = str.str();
-#if PY_VERSION_HEX >= 0x03000000
-sipRes = PyUnicode_FromString(tmpString.c_str());
-#else
-sipRes = PyString_FromString(tmpString.c_str());
-#endif
-%End
+    %End
 
-const char* __str__();
-%MethodCode
-std::stringstream str;
-str << "{";
-PoolThreadMgr::Lock aLock(sipCpp->mutex());
-Data::HeaderContainer::Header &header = sipCpp->header();
-for(std::map<std::string,std::string>::iterator i = header.begin();
-    i != header.end();++i)
-    {
-	str << "'" << i->first << "':";
-	str << "'" << i->second << "',";
-    }
-if(str.str().size() > 1)
-  str.seekp (-1, str.end);
-str << "}";
-const std::string& tmpString = str.str();
-sipRes = tmpString.c_str();
-%End
-void __enter__();
-%MethodCode
-sipCpp->lock();
-%End
+    bool has_key(SIP_PYOBJECT);
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipRes = sipDataHeaderContainerHasKey(headerPtr, a0, &sipIsErr);
+    %End
 
-void __exit__(SIP_PYOBJECT,SIP_PYOBJECT,SIP_PYOBJECT);
-%MethodCode
-sipCpp->unlock();
-%End
+    Py_ssize_t __len__();
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipRes = headerPtr->size();
+    %End
 
-SIP_PYOBJECT values();
-%MethodCode
-PoolThreadMgr::Lock aLock(sipCpp->mutex());
-Data::HeaderContainer::Header &header = sipCpp->header();
-sipRes = PyList_New(header.size());
-int index = 0;
-for(std::map<std::string,std::string>::iterator i = header.begin();
-    i != header.end();++i,++index)
-	PyList_SetItem(sipRes,index,
-	               Py_BuildValue("s",i->second.c_str()));
-%End
+    void  __setitem__(SIP_PYOBJECT, SIP_PYOBJECT);
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipDataHeaderContainerSetItem(headerPtr, a0, a1, &sipIsErr);
+    %End
 
-SIP_PYOBJECT keys();
-%MethodCode
-PoolThreadMgr::Lock aLock(sipCpp->mutex());
-Data::HeaderContainer::Header &header = sipCpp->header();
-sipRes = PyList_New(header.size());
-int index = 0;
-for(std::map<std::string,std::string>::iterator i = header.begin();
-    i != header.end();++i,++index)
-	PyList_SetItem(sipRes,index,
-	               Py_BuildValue("s",i->first.c_str()));
-%End
+    SIP_PYOBJECT __getitem__(SIP_PYOBJECT) const;
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipRes = sipDataHeaderContainerGetItem(headerPtr, a0, &sipIsErr);
+    %End
 
-SIP_PYOBJECT items();
-%MethodCode
-PoolThreadMgr::Lock aLock(sipCpp->mutex());
-Data::HeaderContainer::Header &header = sipCpp->header();
-sipRes = PyList_New(header.size());
-int index = 0;
-for(std::map<std::string,std::string>::iterator i = header.begin();
-    i != header.end();++i,++index)
-	PyList_SetItem(sipRes,index,
-	               Py_BuildValue("(ss)",i->first.c_str(),i->second.c_str()));
-%End
-Data_HeaderContainer_itemIterator iteritems();
-%MethodCode
-sipRes = new Data_HeaderContainer_itemIterator(*sipCpp);
-%End
+    SIP_PYOBJECT get(SIP_PYOBJECT, SIP_PYOBJECT = NULL) const;
+    %MethodCode
+    Data::HeaderContainer::SharedLockedPtr headerPtr(*sipCpp);
+    sipRes = sipDataHeaderContainerGet(headerPtr, a0, a1, &sipIsErr);
+    %End
 
-bool has_key(const char*);
-%MethodCode
-PoolThreadMgr::Lock aLock(sipCpp->mutex());
-Data::HeaderContainer::Header &header = sipCpp->header();
-std::map<std::string,std::string>::iterator i = header.find(a0);
-sipRes = i != header.end();
-%End
-
-int __len__();
-%MethodCode
-sipRes = sipCpp->size();
-%End
-
-void  __setitem__(const char*,const char*);
-%MethodCode
-sipCpp->insert(a0,a1);
-%End
-
-    const char* get(const char *key,const char *defaultValue = NULL) const;
-    const char* operator[](const char *aKey) const;
     int size() const;
     void clear();
   };
+
+  class SidebandContainer
+  {
+    %TypeHeaderCode
+    #ifndef SIP_DATA_SIDEBANDCONTAINER
+    #define SIP_DATA_SIDEBANDCONTAINER
+
+    typedef Data::SidebandContainer::Map SidebandMap;
+
+    inline PyObject *sipDataSidebandContainerRepr(
+                         Data::SidebandContainer::SharedLockedPtr sidebandPtr)
+    {
+        std::stringstream str;
+        str << "{";
+        SidebandMap::iterator it, end = sidebandPtr->end();
+        bool first = true;
+        for (it = sidebandPtr->begin(); it != end; ++it, first = false) {
+            if (!first)
+                str << ", ";
+            str << "'" << it->first << "': ";
+            str << "'" << it->second->repr() << "'";
+        }
+        str << "}";
+        return sipConvertToPyStr(str.str());
+    }
+
+    inline PyObject *sipDataSidebandContainerKeys(
+                         Data::SidebandContainer::SharedLockedPtr sidebandPtr)
+    {
+        PyObject *sipRes = PyList_New(sidebandPtr->size());
+        int index = 0;
+        SidebandMap::iterator it, end = sidebandPtr->end();
+        for (it = sidebandPtr->begin(); it != end; ++it, ++index)
+            PyList_SetItem(sipRes, index, sipConvertToPyStr(it->first));
+	return sipRes;
+    }
+
+    inline bool sipDataSidebandContainerHasKey(
+                    Data::SidebandContainer::SharedLockedPtr sidebandPtr,
+		    PyObject *pyKey, int *sipIsErr)
+    {
+        if (!sipCheckConvertFromPyStr(pyKey)) {
+            PyErr_Format(PyExc_TypeError,
+	                 "Only string key is supported, but got %s",
+                         Py_TYPE(pyKey)->tp_name);    
+            *sipIsErr = 1;
+	    return false;
+        }
+        std::string key = sipConvertFromPyStr(pyKey);
+        return (sidebandPtr->find(key) != sidebandPtr->end());
+    }
+
+    typedef
+    ContainerContextManager<Data::SidebandContainer> SidebandContextManager;
+
+    #endif //SIP_DATA_SIDEBANDCONTAINER
+    %End
+
+  public:
+    class SharedLockedPtr
+    {
+    public:
+	SharedLockedPtr(const SharedLockedPtr& o);
+	SharedLockedPtr(const Data::SidebandContainer& cont);
+
+	bool isLocked();
+	void unLock();
+
+        SIP_PYOBJECT __repr__() const;
+        %MethodCode
+        if (!sipCpp->isLocked())
+            sipRes = sipConvertToPyStr("<Null LockRef>");
+        else
+            sipRes = sipDataSidebandContainerRepr(*sipCpp);
+        %End
+
+        SIP_PYOBJECT __str__();
+        %MethodCode
+        if (!sipCpp->isLocked())
+            sipRes = sipConvertToPyStr("<Null LockRef>");
+        else
+            sipRes = sipDataSidebandContainerRepr(*sipCpp);
+        %End
+
+        SIP_PYOBJECT keys();
+        %MethodCode
+	if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipRes = sipDataSidebandContainerKeys(*sipCpp);
+        %End
+
+        bool has_key(SIP_PYOBJECT);
+        %MethodCode
+	if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else
+  	    sipRes = sipDataSidebandContainerHasKey(*sipCpp, a0, &sipIsErr);
+        %End
+
+        Py_ssize_t __len__();
+        %MethodCode
+        if (!sipCpp->isLocked()) {
+	    PyErr_SetString(PyExc_ValueError, "Null LockRef");
+	    sipIsErr = 1;
+	} else {
+            sipRes = (*sipCpp)->size();
+	}
+        %End
+    };
+
+    SidebandContainer();
+
+    SIP_PYOBJECT __enter__();
+    %MethodCode
+    const sipTypeDef *refTypeDef = sipType_Data_SidebandContainer_SharedLockedPtr;
+    sipRes = SidebandContextManager::enter(refTypeDef, sipSelf, sipCpp, &sipIsErr);
+    %End
+
+    void __exit__(SIP_PYOBJECT,SIP_PYOBJECT,SIP_PYOBJECT);
+    %MethodCode
+    const sipTypeDef *refTypeDef = sipType_Data_SidebandContainer_SharedLockedPtr;
+    SidebandContextManager::exit(refTypeDef, sipSelf, &sipIsErr);
+    %End
+
+    int size() const;
+    void clear();
+  };
+
+  enum TYPE { UNDEF,UINT8,INT8,UINT16,INT16,UINT32,INT32,UINT64,INT64,FLOAT,DOUBLE };
+
   int frameNumber;
   double timestamp;
   Data::HeaderContainer header;
+  Data::SidebandContainer sideband;
   void *buffer
 {
 %GetCode
@@ -323,27 +985,6 @@ if(!sipErr)
 
   void releaseBuffer();
 
-%TypeCode
-#define PY_ARRAY_UNIQUE_SYMBOL _ProcessLibNumpyArray
-#define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION 
-#include "numpy/arrayobject.h"
-#include <iostream>
-using namespace std;
-extern "C"
-{
-#if PY_VERSION_HEX >= 0x03000000
-  int processlib_import_array()
-  {
-    import_array();
-  }
-#else
-  void processlib_import_array()
-  {
-    import_array();
-  }
-#endif
-}
-%End
   SIP_PYOBJECT refcount();
 %MethodCode
   Py_BEGIN_ALLOW_THREADS
@@ -359,6 +1000,23 @@ extern "C"
 %End
 };
 
+namespace sideband {
+
+struct Data /Abstract/
+{
+%TypeHeaderCode
+#include "processlib/sideband/Data.h"
+%End
+  virtual ~Data();
+
+  SIP_PYOBJECT __repr__() const;
+%MethodCode
+  sipRes = sipConvertToPyStr(sipCpp->repr());
+%End
+
+};
+
+}; //namespace sideband
 
 class TaskEventCallback
 {
@@ -450,8 +1108,9 @@ class PoolThreadMgr
 %End
 
  public:
-  static PoolThreadMgr& get() throw();
-  
+  static PoolThreadMgr& get();
+  static void cleanup();
+
   void addProcess(TaskMgr *,bool = true);
 %MethodCode
  Py_BEGIN_ALLOW_THREADS
@@ -459,16 +1118,13 @@ class PoolThreadMgr
  Py_END_ALLOW_THREADS
 %End
   void setNumberOfThread(int);
+  int getNumberOfThread();
   void setTaskMgr(const TaskMgr *);
   void abort();
   void suspend(bool);
   bool wait(double timeout = -1.);
   void quit();
 };
-
-%UnitCode
-#include <lima_repr_attr.cpp>
-%End
 
 %Feature BPM_SUPPORT
 %Include BackgroundSubstraction.sip
@@ -484,3 +1140,4 @@ class PoolThreadMgr
 %Include RoiCounter.sip
 %Include Rotation.sip
 %Include SoftRoi.sip
+%Include RoiCollection.sip

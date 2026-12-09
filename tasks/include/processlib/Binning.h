@@ -20,12 +20,16 @@
 // You should have received a copy of the GNU General Public License
 // along with this program; if not, see <http://www.gnu.org/licenses/>.
 //###########################################################################
+#ifndef PROCESSLIB_BINNING_H
+#define PROCESSLIB_BINNING_H
 #include "processlib/LinkTask.h"
 namespace Tasks
 {
   class DLL_EXPORT Binning : public LinkTask
   {
   public:
+    enum Operation {SUM,MEAN};
+
     Binning();
     Binning(const Binning&);
 
@@ -33,5 +37,7 @@ namespace Tasks
 
     int mXFactor;
     int mYFactor;
+    Operation mOperation;
   };
 }
+#endif

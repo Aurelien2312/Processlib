@@ -19,35 +19,35 @@
 # The behaviour of the ADD_SIP_PYTHON_MODULE macro can be controlled by a
 # number of variables:
 #
-# SIP_INCLUDES - List of directories which SIP will scan through when looking
+# SIP_INCLUDE_DIRS - List of directories which SIP will scan through when looking
 #     for included .sip files. (Corresponds to the -I option for SIP.)
-#
-# SIP_TAGS - List of tags to define when running SIP. (Corresponds to the -t
-#     option for SIP.)
 #
 # SIP_CONCAT_PARTS - An integer which defines the number of parts the C++ code
 #     of each module should be split into. Defaults to 8. (Corresponds to the
 #     -j option for SIP.)
 #
-# SIP_DISABLE_FEATURES - List of feature names which should be disabled
-#     running SIP. (Corresponds to the -x option for SIP.)
-#
-# SIP_EXTRA_OPTIONS - Extra command line options which should be passed on to
-#     SIP.
+# SIP_ABI_VERSION - Set the ABI version
+find_package(Python3 COMPONENTS Interpreter)
 
-set(SIP_INCLUDES)
-set(SIP_TAGS)
-set(SIP_CONCAT_PARTS 8)
+# See https://itk.org/Bug/view.php?id=12265
+get_filename_component(_SIPMACRO_LIST_DIR ${CMAKE_CURRENT_LIST_FILE} PATH)
+
+set(SIP_INCLUDE_DIRS)
+set(SIP_CONCAT_PARTS 7)
 set(SIP_DISABLE_FEATURES)
-set(SIP_EXTRA_OPTIONS)
+set(SIP_ABI_VERSION)
 
-macro(ADD_SIP_PYTHON_MODULE MODULE_NAME MODULE_SIP)
+macro(add_sip_python_module MODULE_NAME MODULE_SIP)
 
     set(EXTRA_LINK_LIBRARIES ${ARGN})
 
     string(REPLACE "." "/" _x ${MODULE_NAME})
+
+
     get_filename_component(_parent_module_path ${_x}  PATH)
     get_filename_component(_child_module_name ${_x} NAME)
+
+    message("_parent_module_path: ${_parent_module_path}")
 
     get_filename_component(_module_path ${MODULE_SIP} PATH)
     get_filename_component(_abs_module_sip ${MODULE_SIP} ABSOLUTE)
@@ -61,63 +61,78 @@ macro(ADD_SIP_PYTHON_MODULE MODULE_NAME MODULE_SIP)
 
     file(MAKE_DIRECTORY ${_module_path})    # Output goes in this dir.
 
-    set(_sip_includes)
-    foreach (_inc ${SIP_INCLUDES})
+    set(_sip_include_dirs)
+    foreach (_inc ${SIP_INCLUDE_DIRS})
         get_filename_component(_abs_inc ${_inc} ABSOLUTE)
-        list(APPEND _sip_includes -I ${_abs_inc})
+        list(APPEND _sip_include_dirs -I ${_abs_inc})
     endforeach (_inc )
 
-    set(_sip_tags)
-    foreach (_tag ${SIP_TAGS})
-        list(APPEND _sip_tags -t ${_tag})
-    endforeach (_tag)
-
-    set(_sip_x)
+   set(_sip_x)
     foreach (_x ${SIP_DISABLE_FEATURES})
-        list(APPEND _sip_x -x ${_x})
+        list(APPEND _sip_x --disabled-feature ${_x})
     endforeach (_x ${SIP_DISABLE_FEATURES})
 
-    set(_message "-DMESSAGE=Generating CPP code for module ${MODULE_NAME}")
+
+    # Set in the pyproject.toml
+    set(_build_path ${PROJECT_SOURCE_DIR}/build-sip)
+    message("_build_path: ${_build_path}")
+
+    set(_message "Generating CPP code for module ${MODULE_NAME}")
     set(_sip_output_files)
     foreach(CONCAT_NUM RANGE 0 ${SIP_CONCAT_PARTS} )
         if( ${CONCAT_NUM} LESS ${SIP_CONCAT_PARTS} )
-            set(_sip_output_files ${_sip_output_files} ${_module_path}/sip${_child_module_name}part${CONCAT_NUM}.cpp )
+            set(_sip_output_files ${_sip_output_files} ${_build_path}/${_child_module_name}/sip${_child_module_name}part${CONCAT_NUM}.cpp )
         endif( ${CONCAT_NUM} LESS ${SIP_CONCAT_PARTS} )
     endforeach(CONCAT_NUM RANGE 0 ${SIP_CONCAT_PARTS} )
 
-    if(NOT WIN32)
-        set(TOUCH_COMMAND touch)
-    else(NOT WIN32)
-        set(TOUCH_COMMAND echo)
-        # instead of a touch command, give out the name and append to the files
-        # this is basically what the touch command does.
-        foreach(filename ${_sip_output_files})
-            file(APPEND filename "")
-        endforeach(filename ${_sip_output_files})
-    endif(NOT WIN32)
+    set(_sip_abi_option)
+    if (SIP_ABI_VERSION)
+	    #string(CONCAT _sip_abi_option "--abi-version " ${SIP_ABI_VERSION}) 
+	    list(APPEND _sip_abi_option --abi-version ${SIP_ABI_VERSION})
+    endif()
+
+    message("command: ${SIP_BUILD_EXECUTABLE} ${_sip_abi_option} ${_sip_x} --no-protected-is-public --pep484-pyi --no-compile --concatenate ${SIP_CONCAT_PARTS}") 
+    message("_sip_output_files: ${_sip_output_files}")
+
     add_custom_command(
-        OUTPUT ${_sip_output_files} 
-        COMMAND ${CMAKE_COMMAND} -E echo ${message}
-        COMMAND ${TOUCH_COMMAND} ${_sip_output_files} 
-        COMMAND ${SIP_EXECUTABLE} ${_sip_tags} ${_sip_x} ${SIP_EXTRA_OPTIONS} -j ${SIP_CONCAT_PARTS} -c ${_module_path} ${_sip_includes} ${_abs_module_sip}
-        COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_SOURCE_DIR}/cmake/checksipexc.py ${_sip_output_files}
+        OUTPUT ${_sip_output_files}
+        COMMAND ${CMAKE_COMMAND} -E echo ${_message}
+        COMMAND ${CMAKE_COMMAND} -E touch ${_sip_output_files}
+	COMMAND ${SIP_BUILD_EXECUTABLE} ${_sip_abi_option} 
+					${_sip_x}
+					--no-protected-is-public 
+					--pep484-pyi --no-compile 
+					--concatenate ${SIP_CONCAT_PARTS}
         DEPENDS ${_abs_module_sip} ${SIP_EXTRA_FILES_DEPEND}
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     )
+
+    # Add the import numpy compilation unit
+    # See https://docs.scipy.org/doc/numpy/reference/c-api.array.html#importing-the-api
+    configure_file(${_SIPMACRO_LIST_DIR}/sip_init_numpy.cpp.in sip/sip_init_numpy.cpp)
+    list(APPEND _sip_output_files "${CMAKE_CURRENT_BINARY_DIR}/sip/sip_init_numpy.cpp")
+
     # not sure if type MODULE could be uses anywhere, limit to cygwin for now
     if (CYGWIN)
         add_library(${_logical_name} MODULE ${_sip_output_files} )
     else (CYGWIN)
         add_library(${_logical_name} SHARED ${_sip_output_files} )
     endif (CYGWIN)
-    target_link_libraries(${_logical_name} ${PYTHON_LIBRARY})
-    target_link_libraries(${_logical_name} ${EXTRA_LINK_LIBRARIES})
+    if (SIP_INCLUDE_DIR)
+        target_include_directories(${_logical_name} PRIVATE ${SIP_INCLUDE_DIR})
+    endif()
+    target_link_libraries(${_logical_name} PRIVATE ${Python3_LIBRARY})
+    target_link_libraries(${_logical_name} PRIVATE ${EXTRA_LINK_LIBRARIES})
     set_target_properties(${_logical_name} PROPERTIES PREFIX "" OUTPUT_NAME ${_child_module_name})
-    
+
     if (WIN32)
       set_target_properties(${_logical_name} PROPERTIES SUFFIX ".pyd")
-      set_target_properties(${_logical_name} PROPERTIES IMPORT_SUFFIX ".dll")
     endif (WIN32)
 
-    install(TARGETS ${_logical_name} DESTINATION "${PYTHON_SITE_PACKAGES_DIR}/${_parent_module_path}")
+    # since lima sip.so module is installed under lima/ do the same limacore
+    install(TARGETS ${_logical_name}
+      LIBRARY DESTINATION "${Python3_SITEARCH}/lima"
+      RUNTIME DESTINATION "${Python3_SITEARCH}/lima"
+    )
 
-endmacro(ADD_SIP_PYTHON_MODULE)
+endmacro(add_sip_python_module)

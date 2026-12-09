@@ -1,0 +1,63 @@
+stages:
+  - build
+  - deploy
+
+build-linux:
+  stage: build
+  script:
+    - conda mambabuild --output-folder=dist conda --channel=http://bcu-ci.esrf.fr/stable
+  artifacts:
+    paths:
+      - dist/
+  tags:
+    - conda
+    - linux
+
+build-win:
+  stage: build
+  script:
+    - call conda mambabuild --output-folder=dist conda -c conda-forge --channel=http://bcu-ci.esrf.fr/stable
+  artifacts:
+    paths:
+      - dist/
+  tags:
+    - conda
+    - win
+
+deploy_devel:
+  stage: deploy
+  environment:
+    name: devel/$CI_COMMIT_REF_NAME
+    url: http://bcu-ci.esrf.fr/devel
+  dependencies:
+    - build-linux
+    - build-win
+  script:
+    - cp -Rf dist/* /conda-devel/
+    - flock /conda-devel/.reindex.lock -c "conda index --channeldata /conda-devel/"
+  tags:
+    - conda
+    - linux
+  only:
+    - branches
+  except:
+    - stable
+  when: manual
+
+deploy_stable:
+  stage: deploy
+  environment:
+    name: production
+    url: http://bcu-ci.esrf.fr/stable
+  dependencies:
+    - build-linux
+    - build-win
+  script:
+    - cp -Rf dist/* /conda/
+    - flock /conda/.reindex.lock -c "conda index --channeldata /conda/"
+  tags:
+    - conda
+    - linux
+  only:
+    - tags
+    - stable

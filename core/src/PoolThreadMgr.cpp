@@ -25,6 +25,9 @@
 #include <sys/time.h>
 #endif
 #include <errno.h>
+#ifdef _WIN32
+#include "win/time_compat.h"
+#endif
 #include "processlib/PoolThreadMgr.h"
 #include "processlib/TaskMgr.h"
 #include "processlib/ProcessExceptions.h"
@@ -32,11 +35,13 @@
 //Static variable
 static const int NB_DEFAULT_THREADS = 2;
 
+static pthread_mutex_t _processMgrLock;
 static PoolThreadMgr *_processMgrPt = NULL;
 static pthread_once_t _init = PTHREAD_ONCE_INIT;
+
 static void _processMgrInit()
 {
-  _processMgrPt = new PoolThreadMgr();
+  pthread_mutex_init(&_processMgrLock,NULL);
 }
 
 PoolThreadMgr::PoolThreadMgr()
@@ -75,7 +80,7 @@ PoolThreadMgr::~PoolThreadMgr()
 */
 void PoolThreadMgr::addProcess(TaskMgr *aProcess,bool aFlag) 
 {
-  Lock aLock(&_lock,aFlag);
+  LockGuard aLock(&_lock,aFlag);
   _processQueue.insert(QueueType::value_type(aProcess->priority(),aProcess));
   aProcess->_pool = this;
   pthread_cond_broadcast(&_cond);
@@ -83,7 +88,7 @@ void PoolThreadMgr::addProcess(TaskMgr *aProcess,bool aFlag)
 
 void PoolThreadMgr::removeProcess(TaskMgr *aProcess,bool aFlag)
 {
-  Lock aLock(&_lock,aFlag);
+  LockGuard aLock(&_lock,aFlag);
   for(QueueType::iterator i = _processQueue.begin();
       i != _processQueue.end();++i)
     {
@@ -101,14 +106,25 @@ void PoolThreadMgr::removeProcess(TaskMgr *aProcess,bool aFlag)
  */
 void PoolThreadMgr::setNumberOfThread(int nbThread) 
 {
-  if(int(_threadID.size()) <= nbThread)
-    _createProcessThread(nbThread - int(_threadID.size()));
+  int curr_nbThread = getNumberOfThread();
+  if(curr_nbThread <= nbThread)
+    _createProcessThread(nbThread - curr_nbThread);
   else
     {
       quit();
       _createProcessThread(nbThread);
     }
 }
+
+/** @brief return the number of thread in the pool
+ * @warning this method is not MT-Safe
+ */
+
+int PoolThreadMgr::getNumberOfThread()
+{
+  return int(_threadID.size());
+}
+
 /** @brief set the image processing mgr 
  *
  *  this is the way to defined the chained process of all images.
@@ -120,7 +136,7 @@ void PoolThreadMgr::setTaskMgr(const TaskMgr *aMgr)
   TaskMgr *refBackgrounMgr = NULL;
   if(aMgr)
     refBackgrounMgr = new TaskMgr(*aMgr);
-  Lock aLock(&_lock);
+  LockGuard aLock(&_lock);
   delete _taskMgr;
   _taskMgr = refBackgrounMgr;
 }
@@ -132,10 +148,11 @@ void PoolThreadMgr::setTaskMgr(const TaskMgr *aMgr)
 
 void PoolThreadMgr::quit()
 {
-  Lock aLock(&_lock);
-  _stopFlag = true;
-  pthread_cond_broadcast(&_cond);
-  aLock.unLock();
+  {
+    LockGuard aLock(&_lock);
+    _stopFlag = true;
+    pthread_cond_broadcast(&_cond);
+  }
 
   for(std::vector<pthread_t>::iterator i = _threadID.begin();
       i != _threadID.end();++i)
@@ -150,7 +167,7 @@ void PoolThreadMgr::quit()
  */
 void PoolThreadMgr::abort()
 {
-  Lock aLock(&_lock);
+  LockGuard aLock(&_lock);
   _suspendFlag = true;
   while(_runningThread) pthread_cond_wait(&_cond,&_lock);
   for(QueueType::iterator i = _processQueue.begin();
@@ -164,7 +181,7 @@ void PoolThreadMgr::abort()
  */
 void PoolThreadMgr::suspend(bool aFlag)
 {
-  Lock aLock(&_lock);
+  LockGuard aLock(&_lock);
   _suspendFlag = aFlag;
   if(!aFlag)
     pthread_cond_broadcast(&_cond);
@@ -184,14 +201,14 @@ bool PoolThreadMgr::wait(double askedTimeout)
 	long((askedTimeout - long(askedTimeout)) * 1e9);
       if(timeout.tv_nsec >= 1000000000L) // Carry
 	++timeout.tv_sec,timeout.tv_nsec -= 1000000000L;
-      Lock aLock(&_lock);
+      LockGuard aLock(&_lock);
       while(_runningThread && !retcode)
 	retcode = pthread_cond_timedwait(&_cond,&_lock,&timeout);
       return retcode != ETIMEDOUT;
     }
   else
     {
-      Lock aLock(&_lock);
+      LockGuard aLock(&_lock);
       while(_runningThread)
 	pthread_cond_wait(&_cond,&_lock);
       return true;
@@ -200,7 +217,7 @@ bool PoolThreadMgr::wait(double askedTimeout)
 void* PoolThreadMgr::_run(void *arg) 
 {
   PoolThreadMgr* processMgrPt = (PoolThreadMgr*)arg;
-  Lock aLock(&processMgrPt->_lock);
+  LockGuard aLock(&processMgrPt->_lock);
   processMgrPt->_runningThread++;
   while(1)
     {
@@ -235,7 +252,7 @@ void* PoolThreadMgr::_run(void *arg)
 	    }
 	  catch(...)
 	    {
-	      aNextTask->error("PoolThreadMgr::_run() : Unknown exception!");
+	      aNextTask->error("Unknown exception!");
 	    }
 	  aLock.lock();
 	  delete aNextTask;
@@ -258,12 +275,21 @@ void PoolThreadMgr::_createProcessThread(int aNumber)
 
 PoolThreadMgr& PoolThreadMgr::get() throw()
 {
-#ifdef WIN32
-  _pthread_once_raw(&_init,_processMgrInit);
-#else
   pthread_once(&_init,_processMgrInit);
-#endif
+  LockGuard aLock(&_processMgrLock);
+  if (_processMgrPt == NULL)
+    _processMgrPt = new PoolThreadMgr();
   return *_processMgrPt;
+}
+
+void PoolThreadMgr::cleanup()
+{
+  pthread_once(&_init,_processMgrInit);
+  LockGuard aLock(&_processMgrLock);
+  if (_processMgrPt != NULL) {
+    delete _processMgrPt;
+    _processMgrPt = NULL;
+  }
 }
 
 #ifdef __unix

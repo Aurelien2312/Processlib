@@ -21,6 +21,7 @@
 // along with this program; if not, see <http://www.gnu.org/licenses/>.
 //###########################################################################
 #ifndef PROCESSLIB_WITHOUT_GSL
+#include <algorithm>
 #include <cstring>
 
 #include <gsl/gsl_fft_complex.h>
@@ -41,16 +42,6 @@
 
 
 using namespace Tasks;
-#ifdef __unix
-template<class INPUT> static inline INPUT max(INPUT a,INPUT b)
-{
-  return a > b ? a : b;
-}
-template<class INPUT> static inline INPUT min(INPUT a,INPUT b)
-{
-  return a < b ? a : b;
-}
-#endif
 
 /** @brief Calculate the image projections in X and Y and
  *  the integrated pixel intensity on the image.
@@ -95,8 +86,8 @@ void BpmTask::_tune_projection(const Data &aSrc,
   
   // X tuning profile
   int tuning_margin = (int)round((aResult.beam_fwhm_y * (mFwhmTunningExtension - 1)) / 2.);
-  int fwhm_min = max(mBorderExclusion,aResult.beam_fwhm_min_y_index - tuning_margin);
-  int fwhm_max = min(aResult.beam_fwhm_max_y_index + tuning_margin,
+  int fwhm_min = std::max(mBorderExclusion,aResult.beam_fwhm_min_y_index - tuning_margin);
+  int fwhm_max = std::min(aResult.beam_fwhm_max_y_index + tuning_margin,
 		     aSrc.dimensions[1] - 1 - mBorderExclusion);
   for(int y = fwhm_min;y < (fwhm_max + 1);++y)
     {
@@ -107,8 +98,8 @@ void BpmTask::_tune_projection(const Data &aSrc,
 
   // Y tuning profile
   tuning_margin = (int)round((aResult.beam_fwhm_x * (mFwhmTunningExtension - 1)) / 2.);
-  fwhm_min = max(mBorderExclusion,aResult.beam_fwhm_min_x_index - tuning_margin);
-  fwhm_max = min(aResult.beam_fwhm_max_x_index + tuning_margin,
+  fwhm_min = std::max(mBorderExclusion,aResult.beam_fwhm_min_x_index - tuning_margin);
+  fwhm_max = std::min(aResult.beam_fwhm_max_x_index + tuning_margin,
 		 aSrc.dimensions[0] - 1 - mBorderExclusion);
   
   for(int y = mBorderExclusion;y < (aSrc.dimensions[1] - mBorderExclusion);++y)
@@ -540,8 +531,8 @@ BpmTask::BpmTask(const BpmTask &aTask) :
       if(mRoiAutomatic) \
 	{ \
 	  int AOI_margin = (int)round(((max_index - min_index) * (mAoiExtension - 1)) / 2.); \
-	  min_index = max(mBorderExclusion,min_index - AOI_margin); \
-	  max_index = min(max_index + AOI_margin,WidthorHeight - 1 - mBorderExclusion); \
+	  min_index = std::max(mBorderExclusion,min_index - AOI_margin); \
+	  max_index = std::min(max_index + AOI_margin,WidthorHeight - 1 - mBorderExclusion); \
 	  aResult.AOI_min_##XorY = min_index; \
 	  aResult.AOI_max_##XorY = max_index; \
 	} \
@@ -583,8 +574,8 @@ BpmTask::BpmTask(const BpmTask &aTask) :
 						       min_index,max_index); \
  \
   int AOI_margin = (int)round((aResult.beam_fwhm_##XorY * (mAoiExtension - 1)) / 2.); \
-  min_index = max(mBorderExclusion,min_index - AOI_margin); \
-  max_index = min(max_index + AOI_margin,WidthorHeight - 1 - mBorderExclusion); \
+  min_index = std::max(mBorderExclusion,min_index - AOI_margin); \
+  max_index = std::min(max_index + AOI_margin,WidthorHeight - 1 - mBorderExclusion); \
 	       \
   _calculate_background<SUMMTYPE>(*projection_##XorY,aResult.mBackgroundLevelTune##XorY, \
 				  min_index,max_index);			\

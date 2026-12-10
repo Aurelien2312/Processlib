@@ -23,6 +23,7 @@
 #include "processlib/ProcessExceptions.h"
 #include "processlib/SoftRoi.h"
 #include "processlib/Stat.h"
+#include <algorithm>
 #include <string.h>
 using namespace Tasks;
 
@@ -51,10 +52,6 @@ void SoftRoi::setRoi(int x1,int x2,
    _y1 = y1,_y2 = y2;
 }
 
-#ifdef __unix
-static inline int min(int a,int b) {return a < b ? a : b;}
-#endif
-
 Data SoftRoi::process(Data &aData)
 {
   if(aData.dimensions.size() != 2)
@@ -63,10 +60,10 @@ Data SoftRoi::process(Data &aData)
 	  _x2 >=0 && _y2 >= 0)
     {
       int depth = aData.depth();
-      int startLineId = min(_y1,aData.dimensions[1] - 1);
-      int endLineId = min(_y2 + 1,aData.dimensions[1]);
-      int startColumnId = min(_x1,aData.dimensions[0] - 1);
-      int endColumnId = min(_x2 + 1,aData.dimensions[0]);
+      int startLineId = std::min(_y1,aData.dimensions[1] - 1);
+      int endLineId = std::min(_y2 + 1,aData.dimensions[1]);
+      int startColumnId = std::min(_x1,aData.dimensions[0] - 1);
+      int endColumnId = std::min(_x2 + 1,aData.dimensions[0]);
       int cropSize = (endColumnId - startColumnId) * depth;
       int lineSize = aData.dimensions[0] * depth;
 

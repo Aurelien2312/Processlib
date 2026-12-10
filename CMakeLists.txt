@@ -163,6 +163,13 @@ target_include_directories(processlib PUBLIC
 target_link_libraries(processlib PUBLIC Threads::Threads)
 
 if(WIN32)
+    foreach(header IN ITEMS stdio_compat.h time_compat.h unistd.h)
+        configure_file(core/include/win/${header}
+            processlib/win/${header} COPYONLY)
+    endforeach()
+    target_include_directories(processlib PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>"
+    )
     find_library(PTHREAD_WIN32_LIB pthread)
     target_link_libraries(processlib PUBLIC ${PTHREAD_WIN32_LIB})
     target_compile_definitions(processlib PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
